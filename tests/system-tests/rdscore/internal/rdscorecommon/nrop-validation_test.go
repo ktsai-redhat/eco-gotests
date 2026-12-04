@@ -2,60 +2,56 @@ package rdscorecommon
 
 import "testing"
 
-// TestParseCPUListForAlignment pins the parseCPUList behaviour the NUMA alignment check relies
-// on: sysfs cpulists arrive with a trailing newline and mix ranges with single CPUs.
-func TestParseCPUListForAlignment(t *testing.T) {
-	cpus, err := parseCPUList("0-2,8,12-13")
+// TestParseNUMAZones covers the zone parsing the NUMA alignment check relies on. The CPU list
+// parsing and subset comparison themselves come from k8s.io/utils/cpuset.
+func TestParseNUMAZones(t *testing.T) {
+	// Real topology from the customcnf pool: each zone owns two disjoint ranges because of
+	// hyperthread sibling numbering, so alignment cannot be a contiguous-range test.
+	output := `/sys/devices/system/node/node0/cpulist:0-127,256-383
+/sys/devices/system/node/node1/cpulist:128-255,384-511
+`
+
+	zones, err := parseNUMAZones(output)
 	if err != nil {
-		t.Fatalf("parseCPUList returned %v", err)
+		t.Fatalf("parseNUMAZones returned %v", err)
 	}
 
-	if expected := 6; len(cpus) != expected {
-		t.Errorf("parseCPUList expanded to %v, expected %d cpus", cpus, expected)
+	if len(zones) != 2 {
+		t.Fatalf("parseNUMAZones found %d zones, expected 2: %v", len(zones), zones)
 	}
 
-	if _, err := parseCPUList("4-5"); err != nil {
-		t.Errorf("parseCPUList on a plain range returned %v", err)
+	node0, ok := zones["node0"]
+	if !ok {
+		t.Fatalf("parseNUMAZones did not key by zone name: %v", zones)
 	}
-}
 
-func TestIsCPUSubset(t *testing.T) {
-	zone := []int{0, 1, 2, 3}
+	if expected := 256; node0.Size() != expected {
+		t.Errorf("node0 has %d cpus, expected %d", node0.Size(), expected)
+	}
 
-	for _, testCase := range []struct {
-		name     string
-		subset   []int
-		expected bool
-	}{
-		{name: "aligned", subset: []int{1, 2}, expected: true},
-		{name: "exact match", subset: []int{0, 1, 2, 3}, expected: true},
-		{name: "spans zones", subset: []int{3, 4}, expected: false},
-		{name: "wholly outside", subset: []int{8}, expected: false},
-		{name: "empty is not aligned", subset: []int{}, expected: false},
-	} {
-		t.Run(testCase.name, func(t *testing.T) {
-			if got := isCPUSubset(testCase.subset, zone); got != testCase.expected {
-				t.Errorf("isCPUSubset(%v, %v) = %t, expected %t",
-					testCase.subset, zone, got, testCase.expected)
-			}
-		})
+	// A CPU from the high range must land in node0, not node1.
+	if !node0.Contains(300) {
+		t.Errorf("node0 should contain cpu 300, got %s", node0.String())
+	}
+
+	if zones["node1"].Contains(300) {
+		t.Errorf("node1 should not contain cpu 300, got %s", zones["node1"].String())
 	}
 }
 
-func TestFormatCPUSet(t *testing.T) {
-	// Sorted numerically, not lexically: 2 must come before 10.
-	input := []int{10, 2, 1}
-
-	if got, expected := formatCPUSet(input), "1,2,10"; got != expected {
-		t.Errorf("formatCPUSet() = %q, expected %q", got, expected)
+func TestParseNUMAZonesMalformed(t *testing.T) {
+	// Blank lines and lines without a colon are skipped rather than failing the run.
+	zones, err := parseNUMAZones("\nnot-a-zone-line\n\n")
+	if err != nil {
+		t.Fatalf("parseNUMAZones returned %v", err)
 	}
 
-	// The caller's slice must not be reordered, it is reused for the alignment comparison.
-	if input[0] != 10 {
-		t.Errorf("formatCPUSet() mutated its argument: %v", input)
+	if len(zones) != 0 {
+		t.Errorf("parseNUMAZones found %d zones in junk input, expected 0", len(zones))
 	}
 
-	if got := formatCPUSet(nil); got != "" {
-		t.Errorf("formatCPUSet(nil) = %q, expected %q", got, "")
+	// An unparseable cpu list is an error, not a silently empty zone.
+	if _, err := parseNUMAZones("/sys/devices/system/node/node0/cpulist:0-x"); err == nil {
+		t.Error("parseNUMAZones accepted an invalid cpu list, expected an error")
 	}
 }

@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"path"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -16,6 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/klog/v2"
+	"k8s.io/utils/cpuset"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -123,7 +123,7 @@ func VerifyNROPWorkload(ctx SpecContext) {
 }
 
 // createNROPWorkload recreates a deployment pinned to the NUMA-aware scheduler and waits for it
-// to become Ready. Both the long-lived survivor workload and the per-phase probe go through
+// to become Ready. Both the persistent workload and the per-phase fresh workload go through
 // here, so they differ only by deployment, container and label name; the namespace, image,
 // command, resources and node selector are shared.
 func createNROPWorkload(deployName, containerName, deployLabel string) {
@@ -230,7 +230,7 @@ func VerifyNROPWorkloadAvailable(ctx SpecContext) {
 	}
 }
 
-// VerifyNROPWorkloadAligned recreates the probe workload and asserts the NUMA-aware scheduler
+// VerifyNROPFreshAligned recreates the fresh workload and asserts the NUMA-aware scheduler
 // placed it somewhere the Topology Manager could align it on a single NUMA zone.
 //
 // Reaching Ready is not sufficient on its own. The Topology Manager rejects a Guaranteed pod it
@@ -239,11 +239,11 @@ func VerifyNROPWorkloadAvailable(ctx SpecContext) {
 // unsuitable nodes still ends up Ready. This asserts both that the placement was right the first
 // time and that the CPUs the container actually received all come from one zone.
 //
-// The probe is recreated rather than inspected in place: once a pod is running the scheduler is
-// out of the loop, so an already-running pod proves nothing about the scheduler's current health.
-// Call this at each phase of an upgrade to re-exercise the scheduling decision.
-func VerifyNROPWorkloadAligned(ctx SpecContext) {
-	By("Recreating the NUMA-aware probe workload to exercise the scheduler")
+// The fresh workload is recreated rather than inspected in place: once a pod is running the
+// scheduler is out of the loop, so an already-running pod proves nothing about the scheduler's
+// current health. Call this at each phase of an upgrade to re-exercise the scheduling decision.
+func VerifyNROPFreshAligned(ctx SpecContext) {
+	By("Recreating the fresh NUMA-aware workload to exercise the scheduler")
 
 	createNROPWorkload(nropDeploy2Name, nropContainerTwoName, nropDeployTwoLabel)
 
@@ -251,17 +251,17 @@ func VerifyNROPWorkloadAligned(ctx SpecContext) {
 	verifyNROPPodsAligned(nropDeployTwoLabel)
 }
 
-// VerifyNROPSurvivorAligned asserts the long-lived NUMA-aware workload created before the upgrade
-// is still running and still NUMA aligned.
+// VerifyNROPPersistentAligned asserts the persistent NUMA-aware workload, created before the
+// upgrade, is still running and still NUMA aligned.
 //
-// This is the complement to VerifyNROPWorkloadAligned: it never recreates anything, so it answers
-// whether the operator keeps serving workloads that were already placed. During the control plane
-// phase of an upgrade the worker pools are paused and the survivor should not move at all; once
-// the worker pools are unpaused its node drains and it is genuinely rescheduled, which makes this
-// a second alignment data point on an upgraded cluster. The pod may legitimately come back on a
+// This is the complement to VerifyNROPFreshAligned: it never recreates anything, so it answers
+// whether the operator keeps serving workloads that were already placed. During the control
+// plane phase of an upgrade the worker pools are paused and it should not move at all; once the
+// worker pools are unpaused its node drains and it is genuinely rescheduled, which makes this a
+// second alignment data point on an upgraded cluster. The pod may legitimately come back on a
 // different node and a different zone, so alignment is asserted against whichever single zone it
 // landed on, never against its previous one.
-func VerifyNROPSurvivorAligned(ctx SpecContext) {
+func VerifyNROPPersistentAligned(ctx SpecContext) {
 	By("Asserting the long-lived NUMA-aware workload is still available")
 
 	VerifyNROPWorkloadAvailable(ctx)
@@ -352,10 +352,12 @@ func verifyPodNUMAAligned(nropPod *pod.Builder) {
 	Expect(err).ToNot(HaveOccurred(),
 		fmt.Sprintf("Failed to read the cpuset of pod %q", nropPod.Definition.Name))
 
-	podCPUs, err := parseCPUList(strings.TrimSpace(output.String()))
+	// cpuset.Parse is the parser kubelet itself uses, so it agrees with the format the kernel
+	// emits. It does not tolerate surrounding whitespace, hence the trim.
+	podCPUs, err := cpuset.Parse(strings.TrimSpace(output.String()))
 	Expect(err).ToNot(HaveOccurred(),
 		fmt.Sprintf("Failed to parse the cpuset %q of pod %q", output.String(), nropPod.Definition.Name))
-	Expect(podCPUs).ToNot(BeEmpty(),
+	Expect(podCPUs.IsEmpty()).To(BeFalse(),
 		fmt.Sprintf("Pod %q reported an empty cpuset", nropPod.Definition.Name))
 
 	zones := readNodeNUMAZones(nropPod)
@@ -363,7 +365,7 @@ func verifyPodNUMAAligned(nropPod *pod.Builder) {
 	alignedZone := ""
 
 	for zoneName, zoneCPUs := range zones {
-		if isCPUSubset(podCPUs, zoneCPUs) {
+		if podCPUs.IsSubsetOf(zoneCPUs) {
 			alignedZone = zoneName
 
 			break
@@ -373,7 +375,7 @@ func verifyPodNUMAAligned(nropPod *pod.Builder) {
 	zoneSummary := []string{}
 
 	for zoneName, zoneCPUs := range zones {
-		zoneSummary = append(zoneSummary, fmt.Sprintf("%s=[%s]", zoneName, formatCPUSet(zoneCPUs)))
+		zoneSummary = append(zoneSummary, fmt.Sprintf("%s=[%s]", zoneName, zoneCPUs.String()))
 	}
 
 	sort.Strings(zoneSummary)
@@ -381,40 +383,24 @@ func verifyPodNUMAAligned(nropPod *pod.Builder) {
 	Expect(alignedZone).ToNot(BeEmpty(),
 		fmt.Sprintf("Pod %q on node %q is not NUMA aligned: CPUs [%s] span multiple zones (%s)",
 			nropPod.Definition.Name, nropPod.Definition.Spec.NodeName,
-			formatCPUSet(podCPUs), strings.Join(zoneSummary, " ")))
+			podCPUs.String(), strings.Join(zoneSummary, " ")))
 
 	klog.V(rdscoreparams.RDSCoreLogLevel).Infof("Pod %q on node %q is aligned on %s with CPUs [%s]",
-		nropPod.Definition.Name, nropPod.Definition.Spec.NodeName, alignedZone, formatCPUSet(podCPUs))
+		nropPod.Definition.Name, nropPod.Definition.Spec.NodeName, alignedZone, podCPUs.String())
 }
 
 // readNodeNUMAZones returns the CPUs of each NUMA zone of the node the pod is running on, keyed
 // by zone name. sysfs is not namespaced, so the pod observes the node's real topology.
-func readNodeNUMAZones(nropPod *pod.Builder) map[string][]int {
+func readNodeNUMAZones(nropPod *pod.Builder) map[string]cpuset.CPUSet {
 	output, err := nropPod.ExecCommand([]string{"sh", "-c", numaZonesCmd})
 	Expect(err).ToNot(HaveOccurred(),
 		fmt.Sprintf("Failed to read the NUMA topology of the node hosting pod %q",
 			nropPod.Definition.Name))
 
-	zones := map[string][]int{}
-
-	for _, line := range strings.Split(output.String(), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-
-		// Each line is "/sys/devices/system/node/node0/cpulist:0-31,64-95".
-		zonePath, cpuList, found := strings.Cut(line, ":")
-		if !found {
-			continue
-		}
-
-		zoneCPUs, err := parseCPUList(cpuList)
-		Expect(err).ToNot(HaveOccurred(),
-			fmt.Sprintf("Failed to parse the cpu list of %q", zonePath))
-
-		zones[path.Base(path.Dir(zonePath))] = zoneCPUs
-	}
+	zones, err := parseNUMAZones(output.String())
+	Expect(err).ToNot(HaveOccurred(),
+		fmt.Sprintf("Failed to parse the NUMA topology of the node hosting pod %q",
+			nropPod.Definition.Name))
 
 	Expect(zones).ToNot(BeEmpty(),
 		fmt.Sprintf("Found no NUMA zones on the node hosting pod %q", nropPod.Definition.Name))
@@ -422,38 +408,29 @@ func readNodeNUMAZones(nropPod *pod.Builder) map[string][]int {
 	return zones
 }
 
-// isCPUSubset reports whether every CPU in subset is also in superset. An empty subset is not
-// considered aligned.
-func isCPUSubset(subset, superset []int) bool {
-	if len(subset) == 0 {
-		return false
-	}
+// parseNUMAZones parses the output of numaZonesCmd, whose lines look like
+// "/sys/devices/system/node/node0/cpulist:0-31,64-95", into zone name to CPU set.
+func parseNUMAZones(output string) (map[string]cpuset.CPUSet, error) {
+	zones := map[string]cpuset.CPUSet{}
 
-	inSuperset := make(map[int]bool, len(superset))
-	for _, cpu := range superset {
-		inSuperset[cpu] = true
-	}
-
-	for _, cpu := range subset {
-		if !inSuperset[cpu] {
-			return false
+	for _, line := range strings.Split(output, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
 		}
+
+		zonePath, cpuList, found := strings.Cut(line, ":")
+		if !found {
+			continue
+		}
+
+		zoneCPUs, err := cpuset.Parse(strings.TrimSpace(cpuList))
+		if err != nil {
+			return nil, fmt.Errorf("failed to parse the cpu list of %q: %w", zonePath, err)
+		}
+
+		zones[path.Base(path.Dir(zonePath))] = zoneCPUs
 	}
 
-	return true
-}
-
-// formatCPUSet renders a CPU list as a sorted comma-separated string, for failure messages.
-func formatCPUSet(cpus []int) string {
-	sorted := make([]int, len(cpus))
-	copy(sorted, cpus)
-	sort.Ints(sorted)
-
-	formatted := make([]string, 0, len(sorted))
-
-	for _, cpu := range sorted {
-		formatted = append(formatted, strconv.Itoa(cpu))
-	}
-
-	return strings.Join(formatted, ",")
+	return zones, nil
 }
